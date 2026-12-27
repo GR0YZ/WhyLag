@@ -13,7 +13,7 @@ jobs:
   build:
     runs-on: windows-latest
     env:
-      WHYLAG_REPO: ${{ github.repository }}
+      WHYLAG_REPO_ID: ${{ github.repository_id }}
       WHYLAG_OWNER_ID: ${{ github.repository_owner_id }}
     steps:
       - uses: actions/checkout@v4
@@ -60,9 +60,48 @@ jobs:
             WhyLag.exe
             SHA256SUMS.txt
           if-no-files-found: error
+  package:
+    needs: build
+    runs-on: ubuntu-latest
+    container: debian:trixie-slim
+    steps:
+      - name: Install x64 NSIS compiler
+        run: |
+          apt-get update
+          apt-get install -y --no-install-recommends ca-certificates git nsis
+      - uses: actions/checkout@v4
+        with:
+          persist-credentials: false
+      - uses: actions/download-artifact@v4
+        with:
+          name: WhyLag-win64
+      - name: Build installer from the tested executable
+        run: |
+          tr -d '\r' < SHA256SUMS.txt | sha256sum --check
+          sh installer/build.sh
+      - uses: actions/upload-artifact@v4
+        with:
+          name: WhyLag-Windows
+          path: |
+            WhyLag.exe
+            WhyLag-Setup.exe
+            SHA256SUMS.txt
+          if-no-files-found: error
+  test-installer:
+    needs: package
+    runs-on: windows-latest
+    steps:
+      - uses: actions/checkout@v4
+        with:
+          persist-credentials: false
+      - uses: actions/download-artifact@v4
+        with:
+          name: WhyLag-Windows
+      - name: Check installation, both shortcuts and uninstall
+        run: ./installer/test.ps1
   release:
     if: startsWith(github.ref, 'refs/tags/v')
-    needs: build
+    needs: test-installer
     runs-on: ubuntu-latest
     permissions:
       contents: write
@@ -72,7 +111,7 @@ jobs:
           persist-credentials: false
       - uses: actions/download-artifact@v4
         with:
-          name: WhyLag-win64
+          name: WhyLag-Windows
       - name: Publish stable release
         env:
           GH_TOKEN: ${{ github.token }}
@@ -80,4 +119,8 @@ jobs:
           version=$(python3 -c 'import tomllib; print(tomllib.load(open("Cargo.toml","rb"))["package"]["version"])')
           [[ "$GITHUB_REF_NAME" == "v$version" && "$version" =~ ^[0-9]+\.[0-9]+\.[0-9]+$ ]]
           tr -d '\r' < SHA256SUMS.txt | sha256sum --check
-          gh release create "$GITHUB_REF_NAME" WhyLag.exe SHA256SUMS.txt --verify-tag --generate-notes --title "WhyLag $version" --notes "Windows 10/11 x64. Скачайте WhyLag.exe в отдельную папку и запустите. Установка не нужна. Контрольная сумма находится в SHA256SUMS.txt."
+          notes=(--generate-notes)
+          if [[ -f "docs/$GITHUB_REF_NAME.md" ]]; then
+            notes=(--notes-file "docs/$GITHUB_REF_NAME.md")
+          fi
+          gh release create "$GITHUB_REF_NAME" WhyLag.exe WhyLag-Setup.exe SHA256SUMS.txt --verify-tag --title "WhyLag $version" "${notes[@]}"
