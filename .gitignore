@@ -1,2 +1,5 @@
 /target/
 WhyLag*.json
+/WhyLag.exe
+/WhyLag-Setup.exe
+/SHA256SUMS.txt

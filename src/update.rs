@@ -5,9 +5,10 @@ use std::path::Path;
 
 const ASSET: &str = "WhyLag.exe";
 const LIMIT: usize = 32 * 1024 * 1024;
-const REPO: &str = match option_env!("WHYLAG_REPO") {
-    Some(r) => r,
-    None => "Groyz-soft/WhyLag",
+// GitHub keeps these IDs stable across account and repository renames.
+const REPO_ID: &str = match option_env!("WHYLAG_REPO_ID") {
+    Some(id) => id,
+    None => "1513577549",
 };
 const OWNER_ID: &str = match option_env!("WHYLAG_OWNER_ID") {
     Some(r) => r,
@@ -16,6 +17,7 @@ const OWNER_ID: &str = match option_env!("WHYLAG_OWNER_ID") {
 
 #[derive(Deserialize)]
 struct Repo {
+    id: u64,
     owner: Owner,
     full_name: String,
 }
@@ -38,7 +40,15 @@ struct Asset {
 }
 
 fn trusted(repo: &Repo) -> bool {
-    repo.owner.id.to_string() == OWNER_ID && repo.full_name.eq_ignore_ascii_case(REPO)
+    repo.id.to_string() == REPO_ID && repo.owner.id.to_string() == OWNER_ID
+}
+
+fn repo_api_path() -> String {
+    format!("/repositories/{REPO_ID}")
+}
+
+fn download_path(repo: &Repo, tag: &str) -> String {
+    format!("/{}/releases/download/{tag}/{ASSET}", repo.full_name)
 }
 
 fn candidate<'a>(release: &'a Release, current: &str) -> Result<Option<&'a Asset>, String> {
@@ -100,27 +110,21 @@ pub static INSTALL: std::sync::Mutex<()> = std::sync::Mutex::new(());
 #[cfg(windows)]
 pub fn check() -> Result<Option<String>, String> {
     use std::{env, io::Write};
-    let json = get("api.github.com", &format!("/repos/{REPO}"), 1024 * 1024)?;
+    let api = repo_api_path();
+    let json = get("api.github.com", &api, 1024 * 1024)?;
     let repo: Repo = serde_json::from_slice(&json).map_err(|_| "Некорректный ответ GitHub")?;
     if !trusted(&repo) {
-        return Err("Изменился владелец репозитория".into());
+        return Err("Изменился репозиторий или его владелец".into());
     }
-    let json = get(
-        "api.github.com",
-        &format!("/repos/{REPO}/releases/latest"),
-        1024 * 1024,
-    )?;
+    let latest = format!("{api}/releases/latest");
+    let json = get("api.github.com", &latest, 1024 * 1024)?;
     let release: Release =
         serde_json::from_slice(&json).map_err(|_| "Не удалось прочитать релиз")?;
     let Some(asset) = candidate(&release, env!("CARGO_PKG_VERSION"))? else {
         return Ok(None);
     };
     let tag = &release.tag_name;
-    let data = get(
-        "github.com",
-        &format!("/{REPO}/releases/download/{tag}/{ASSET}"),
-        asset.size,
-    )?;
+    let data = get("github.com", &download_path(&repo, tag), asset.size)?;
     verify(asset, &data)?;
     let path = env::current_exe().map_err(|e| e.to_string())?;
     let dir = path.parent().ok_or("Нет папки приложения")?;
@@ -235,12 +239,23 @@ mod tests {
     #[test]
     fn checks_source() {
         let mut r = Repo {
-            full_name: REPO.to_owned(),
+            id: REPO_ID.parse().unwrap(),
+            full_name: "GR0YZ/WhyLag".into(),
             owner: Owner {
                 id: OWNER_ID.parse().unwrap(),
             },
         };
         assert!(trusted(&r));
+        assert_eq!(repo_api_path(), format!("/repositories/{}", r.id));
+        r.full_name = "renamed-owner/WhyLag".into();
+        assert!(trusted(&r));
+        assert_eq!(
+            download_path(&r, "v0.1.2"),
+            "/renamed-owner/WhyLag/releases/download/v0.1.2/WhyLag.exe"
+        );
+        r.id += 1;
+        assert!(!trusted(&r));
+        r.id -= 1;
         r.owner.id += 1;
         assert!(!trusted(&r));
     }
