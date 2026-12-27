@@ -1,0 +1,83 @@
+name: Windows
+on:
+  push:
+    branches: [main]
+    tags: ['v*']
+  pull_request:
+  workflow_dispatch:
+
+permissions:
+  contents: read
+
+jobs:
+  build:
+    runs-on: windows-latest
+    env:
+      WHYLAG_REPO: ${{ github.repository }}
+      WHYLAG_OWNER_ID: ${{ github.repository_owner_id }}
+    steps:
+      - uses: actions/checkout@v4
+        with:
+          persist-credentials: false
+      - name: Configure MinGW and Rust
+        run: |
+          $mingw = @("C:\mingw64\bin","C:\msys64\mingw64\bin","C:\msys64\ucrt64\bin") |
+            Where-Object { (Test-Path "$_\gcc.exe") -and (Test-Path "$_\windres.exe") } |
+            Select-Object -First 1
+          if (!$mingw) { throw "MinGW-w64 with windres not found" }
+          $mingw >> $env:GITHUB_PATH
+          rustup toolchain install 1.91.1-x86_64-pc-windows-gnu --profile minimal --component rustfmt,clippy
+          if ($LASTEXITCODE) { exit 1 }
+          rustup override set 1.91.1-x86_64-pc-windows-gnu
+      - name: Check and test
+        run: |
+          cargo fmt --check
+          if ($LASTEXITCODE) { exit 1 }
+          cargo clippy --locked --all-targets -- -D warnings
+          if ($LASTEXITCODE) { exit 1 }
+          cargo test --locked
+      - name: Build
+        run: |
+          cargo build --locked --release
+          if ($LASTEXITCODE) { exit 1 }
+          Copy-Item target/release/whylag.exe WhyLag.exe
+          $hash = (Get-FileHash WhyLag.exe -Algorithm SHA256).Hash.ToLowerInvariant()
+          "$hash  WhyLag.exe" | Set-Content -Encoding ascii SHA256SUMS.txt
+      - name: Launch smoke test
+        run: |
+          $p = Start-Process .\WhyLag.exe -ArgumentList '--demo' -PassThru
+          try {
+            Start-Sleep 3
+            $p.Refresh()
+            if ($p.HasExited -or $p.MainWindowHandle -eq [IntPtr]::Zero -or !$p.Responding) { throw 'No responsive window' }
+          } finally {
+            if (!$p.HasExited) { $p.Kill() }
+          }
+      - uses: actions/upload-artifact@v4
+        with:
+          name: WhyLag-win64
+          path: |
+            WhyLag.exe
+            SHA256SUMS.txt
+          if-no-files-found: error
+  release:
+    if: startsWith(github.ref, 'refs/tags/v')
+    needs: build
+    runs-on: ubuntu-latest
+    permissions:
+      contents: write
+    steps:
+      - uses: actions/checkout@v4
+        with:
+          persist-credentials: false
+      - uses: actions/download-artifact@v4
+        with:
+          name: WhyLag-win64
+      - name: Publish stable release
+        env:
+          GH_TOKEN: ${{ github.token }}
+        run: |
+          version=$(python3 -c 'import tomllib; print(tomllib.load(open("Cargo.toml","rb"))["package"]["version"])')
+          [[ "$GITHUB_REF_NAME" == "v$version" && "$version" =~ ^[0-9]+\.[0-9]+\.[0-9]+$ ]]
+          tr -d '\r' < SHA256SUMS.txt | sha256sum --check
+          gh release create "$GITHUB_REF_NAME" WhyLag.exe SHA256SUMS.txt --verify-tag --generate-notes --title "WhyLag $version" --notes "Windows 10/11 x64. Скачайте WhyLag.exe в отдельную папку и запустите. Установка не нужна. Контрольная сумма находится в SHA256SUMS.txt."
