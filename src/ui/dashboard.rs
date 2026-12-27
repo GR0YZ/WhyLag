@@ -1,10 +1,9 @@
 use super::{App, draw::*};
-use crate::history::{Cause, Sample};
+use crate::history::{Cause, RESOURCES as KEYS, Sample};
 use windows_sys::Win32::Graphics::Gdi::{DT_CENTER, DT_RIGHT};
 
 const COLORS: [u32; 4] = [0x74b7f4, 0x7bc7a0, 0xb19bdf, 0xe9bb6a];
 const NAMES: [&str; 4] = ["Процессор", "Видеокарта", "Память", "Диск"];
-const KEYS: [Cause; 4] = [Cause::Cpu, Cause::Gpu, Cause::Ram, Cause::Disk];
 const LEFT: i32 = 152;
 const RIGHT: i32 = 1079;
 const BASE: i32 = 88;
@@ -29,7 +28,7 @@ fn index(c: Cause) -> Option<usize> {
     KEYS.iter().position(|k| *k == c)
 }
 fn value(s: &Sample, i: usize) -> Option<f64> {
-    [Some(s.cpu), s.gpu, Some(s.ram), s.disk][i]
+    s.loads()[i]
 }
 fn pct(v: Option<f64>) -> String {
     v.map_or("—".into(), |x| format!("{x:.1}%"))
@@ -37,6 +36,11 @@ fn pct(v: Option<f64>) -> String {
 
 #[derive(Clone, Copy, Debug, PartialEq)]
 pub enum Action {
+    Mark,
+    Earlier(u64),
+    Hotkey,
+    Details,
+    Journal,
     Save,
     Settings,
     Tray,
@@ -54,6 +58,13 @@ pub enum Action {
 }
 
 impl App {
+    fn earlier(&self) -> Option<&Sample> {
+        if !self.details {
+            return None;
+        }
+        self.history.preceding_spike(self.selected?)
+    }
+
     pub fn hit(&self, x: i32, y: i32) -> Action {
         use Action::*;
         if (0..48).contains(&y) {
@@ -69,18 +80,23 @@ impl App {
                 if (380..482).contains(&x) {
                     return Live;
                 }
+                if (490..669).contains(&x) {
+                    return Mark;
+                }
             }
         }
         if self.settings {
             return match (x, y) {
                 (24..=170, 66..=110) => Back,
                 (779..=1032, 156..=196) if !self.demo => Auto,
+                (779..=1032, 300..=344) if !self.demo => Hotkey,
                 (818..=1032, 211..=249) if !self.demo => Check,
                 _ => None,
             };
         }
         match (x, y) {
             (LEFT..=RIGHT, 48..BOTTOM) => Chart(x),
+            (365..SPLIT, BOTTOM..424) => self.earlier().map_or(None, |s| Earlier(s.timestamp_ms)),
             (284..SPLIT, 424..ROW) => {
                 for (i, (a, w, _)) in COL.iter().enumerate() {
                     if x >= *a && x < a + w {
@@ -89,6 +105,9 @@ impl App {
                 }
                 None
             }
+            (681..=861, BOTTOM..424) => Journal,
+            (862..=997, BOTTOM..424) if !self.history.samples.is_empty() => Details,
+            (SPLIT..=1079, BOTTOM..712) if self.details => None,
             (1000..=1035, BOTTOM..424) if self.page > 0 => Prev,
             (1036..=1079, BOTTOM..424) if (self.page + 1) * PAGE < self.history.events.len() => {
                 Next
@@ -173,6 +192,20 @@ impl App {
             c.line(&[(397, 19), (403, 24), (397, 29)], 2, fg);
             c.divider(406, 18, 12, fg);
             c.text(416, 17, 64, 14, fg, false, "Сейчас");
+            c.divider(487, 14, 20, EDGE);
+            if self.hover == Action::Mark {
+                c.rect(491, 7, 177, 34, 4, EDGE)
+            }
+            let x = if self.hotkey { 505 } else { 543 };
+            c.line(
+                &[(x, 31), (x, 16), (x + 11, 16), (x + 11, 24), (x, 24)],
+                1,
+                ACCENT,
+            );
+            c.text(x + 21, 17, 63, 14, TXT, false, "Метка");
+            if self.hotkey {
+                c.text(583, 18, 87, 13, MUTED, false, "Ctrl+Alt+F8");
+            }
         }
         for (i, (x, w, name)) in TOOLS.into_iter().enumerate() {
             let on = self.hover == [Action::Save, Action::Settings, Action::Tray][i]
@@ -356,6 +389,16 @@ impl App {
                 let left = xpos(e.start);
                 let width = (xpos(e.end) - left + 2).max(4).min(1080 - left);
                 c.rect(left, y, width, 3, 0, ACCENT);
+            } else if e.cause == Cause::Marker {
+                c.divider(x, BASE - 10, 15, ACCENT);
+                c.rect(
+                    if x > RIGHT - 9 { x - 9 } else { x },
+                    BASE - 10,
+                    10,
+                    6,
+                    0,
+                    ACCENT,
+                );
             } else {
                 for y in (BASE..BOTTOM).step_by(7) {
                     c.divider(x, y, 3, RED)
@@ -391,16 +434,54 @@ impl App {
                 &s.time,
             );
         }
-        c.text(
-            SPLIT + 18,
-            393,
-            290,
-            17,
-            TXT,
-            true,
-            &format!("Журнал событий ({})", self.history.events.len()),
-        );
-        if self.history.events.len() > PAGE {
+        if let Some(s) = self.earlier() {
+            if self.hover == Action::Earlier(s.timestamp_ms) {
+                c.rect(367, 386, 308, 32, 3, EDGE);
+            }
+            let kind = if s.delay_ms >= 300 {
+                "Задержка"
+            } else {
+                "Высокая нагрузка"
+            };
+            c.print(
+                370,
+                394,
+                292,
+                15,
+                ACCENT,
+                false,
+                &format!("←  {kind} до метки в {}", s.time),
+                DT_RIGHT,
+            );
+        }
+        for (x, w, action, label, active) in [
+            (
+                681,
+                181,
+                Action::Journal,
+                format!("Журнал ({})", self.history.events.len()),
+                !self.details,
+            ),
+            (862, 136, Action::Details, "Разбор".into(), self.details),
+        ] {
+            if self.hover == action {
+                c.rect(x + 4, 386, w - 8, 32, 3, EDGE);
+            }
+            c.print(
+                x,
+                393,
+                w,
+                17,
+                if active { TXT } else { SUB },
+                active,
+                &label,
+                DT_CENTER,
+            );
+            if active {
+                c.rect(x + 15, 421, w - 30, 3, 0, ACCENT);
+            }
+        }
+        if !self.details && self.history.events.len() > PAGE {
             for (action, x, d, active) in [
                 (Action::Prev, 1017, -1, self.page > 0),
                 (
@@ -442,17 +523,10 @@ impl App {
                 DT_RIGHT,
             );
         }
-        for (x, w, t, align) in [
-            (710, 79, "Время", 0),
-            (791, 127, "Событие", 0),
-            (915, 67, "Длит.", DT_RIGHT),
-            (982, 78, "Пик", DT_RIGHT),
-        ] {
-            c.print(x, 433, w, 14, SUB, false, t, align);
-        }
-        c.rule(0, ROW - 1, 1080, EDGE);
+        let width = if self.details { SPLIT } else { 1080 };
+        c.rule(0, ROW - 1, width, EDGE);
         for i in 1..PAGE as i32 {
-            c.rule(0, ROW + i * HEIGHT - 1, 1080, GRID);
+            c.rule(0, ROW + i * HEIGHT - 1, width, GRID);
         }
         if let Some(s) = current {
             let rows = s.ranked(self.sort);
@@ -499,6 +573,21 @@ impl App {
                 }
             }
         }
+        c.divider(SPLIT, BOTTOM, 712 - BOTTOM, EDGE);
+        if self.details
+            && let Some(s) = current
+        {
+            self.analysis(c, s);
+            return;
+        }
+        for (x, w, t, align) in [
+            (710, 79, "Время", 0),
+            (791, 127, "Событие", 0),
+            (915, 67, "Длит.", DT_RIGHT),
+            (982, 78, "Пик", DT_RIGHT),
+        ] {
+            c.print(x, 433, w, 14, SUB, false, t, align);
+        }
         if self.history.events.is_empty() {
             c.rect(SPLIT + 1, ROW, 1080 - SPLIT, 712 - ROW, 0, BG);
             c.text(700, 477, 345, 15, TXT, false, "Событий пока нет");
@@ -539,11 +628,12 @@ impl App {
                         COLORS[k],
                         format!("{:.0}%", value(p, k).unwrap_or_default()),
                     ),
+                    None if e.cause == Cause::Marker => ("Метка", ACCENT, "—".into()),
                     None => ("Задержка", RED, format!("{} мс", p.delay_ms)),
                 };
                 c.rect(792, y + 12, 8, 8, 1, color);
                 c.text(809, y + 8, 110, 15, TXT, false, name);
-                let duration = if e.cause == Cause::Delay && e.start == e.end {
+                let duration = if e.start == e.end {
                     "—".into()
                 } else {
                     format!("{} с", (e.end - e.start) / 1000 + 1)
@@ -559,7 +649,96 @@ impl App {
                 );
             }
         }
-        c.divider(SPLIT, BOTTOM, 712 - BOTTOM, EDGE);
+    }
+
+    fn analysis(&self, c: &mut Canvas, s: &Sample) {
+        let a = self.history.analyze(s);
+        c.text(699, 433, 115, 14, SUB, false, "Ресурс");
+        for (x, w, label) in [
+            (813, 78, "До¹"),
+            (895, 80, "В момент"),
+            (981, 79, "Δ, п. п."),
+        ] {
+            c.print(x, 433, w, 14, SUB, false, label, DT_RIGHT);
+        }
+        c.rule(SPLIT, 455, 400, EDGE);
+        for (i, key) in KEYS.iter().enumerate() {
+            let y = ROW + i as i32 * HEIGHT;
+            let now = value(s, i);
+            let before = a.before[i];
+            let diff = now.zip(before).map(|(x, b)| x - b);
+            let active = Some(*key) == a.focus;
+            if active {
+                c.rect(SPLIT + 1, y, 399, HEIGHT - 1, 0, SELECT);
+            }
+            c.rect(699, y + 12, 8, 8, 1, COLORS[i]);
+            c.text(717, y + 8, 100, 15, TXT, false, NAMES[i]);
+            c.number(813, y + 9, 78, 15, SUB, &pct(before));
+            c.number(895, y + 9, 80, 15, TXT, &pct(now));
+            let change = diff.map_or_else(
+                || "—".into(),
+                |d| {
+                    if d.abs() < 0.05 {
+                        "0.0".into()
+                    } else {
+                        format!("{d:+.1}")
+                    }
+                },
+            );
+            c.number(
+                981,
+                y + 9,
+                79,
+                15,
+                if active { ACCENT } else { SUB },
+                &change,
+            );
+            c.rule(SPLIT + 1, y + HEIGHT - 1, 399, GRID);
+        }
+        c.text(
+            699,
+            593,
+            366,
+            14,
+            MUTED,
+            false,
+            "¹ Среднее за 10 с до события или замера.",
+        );
+        let (title, line1, line2) = match a.focus {
+            Some(Cause::Cpu) => (
+                "Высокая нагрузка на CPU",
+                "Проверьте лидеров в столбце CPU. Поставьте",
+                "фоновые задачи на паузу и повторите тест.",
+            ),
+            Some(Cause::Gpu) => (
+                "Видеокарта под нагрузкой",
+                "Попробуйте ограничить FPS или снизить",
+                "качество теней. Сравните тот же участок игры.",
+            ),
+            Some(Cause::Ram) => (
+                "Мало свободной памяти",
+                "Отсортируйте процессы по ОЗУ. Сохраните",
+                "работу и закройте ненужные вкладки.",
+            ),
+            Some(Cause::Disk) => (
+                "Диск почти полностью занят",
+                "Приостановите загрузки и синхронизацию.",
+                "Учтите, что I/O включает и сетевой обмен.",
+            ),
+            _ if s.delay_ms >= 300 => (
+                "Таймер сработал с опозданием",
+                "Видимых перегрузок нет. Проверьте соседние",
+                "секунды и время кадра в самой игре.",
+            ),
+            _ => (
+                "Явных всплесков не видно",
+                "Посмотрите на секунду или две раньше.",
+                "Краткий фриз мог попасть между замерами.",
+            ),
+        };
+        c.text(699, 624, 368, 16, TXT, true, title);
+        c.text(699, 651, 368, 15, SUB, false, line1);
+        c.text(699, 673, 368, 15, SUB, false, line2);
     }
 
     fn preferences(&self, c: &mut Canvas) {
@@ -608,17 +787,41 @@ impl App {
             c.print(818, 222, 214, 15, TXT, true, "Проверить сейчас", DT_CENTER);
         }
         c.rule(0, 286, 1080, EDGE);
-        c.text(34, 320, 520, 20, TXT, true, "Как читать показания");
+        c.text(34, 311, 720, 17, TXT, true, "Метка фриза");
+        c.text(
+            193,
+            312,
+            580,
+            15,
+            SUB,
+            false,
+            if self.demo {
+                "В деморежиме доступна кнопка «Метка»."
+            } else {
+                "Отмечает последний замер, даже когда окно скрыто в трее."
+            },
+        );
+        if !self.demo {
+            c.rect(793, 311, 18, 18, 2, if self.hotkey { ACCENT } else { SUB });
+            if self.hotkey {
+                c.line(&[(796, 319), (800, 324), (808, 315)], 2, BG);
+            } else {
+                c.rect(795, 313, 14, 14, 0, BG);
+            }
+            c.text(821, 312, 218, 15, TXT, false, "Включить Ctrl+Alt+F8");
+        }
+        c.rule(0, 355, 1080, EDGE);
+        c.text(34, 380, 520, 20, TXT, true, "Как читать показания");
         for (i,(title,detail)) in [
             ("Задержка","Отдельный таймер отмечает опоздания от 300 мс. Это не измерение FPS."),
             ("Пороги","Два замера подряд от 92% CPU, 98% GPU, 94% памяти или 95% диска создают событие."),
-            ("Графики","Масштаб каждой дорожки от 0 до 100%. Средняя линия соответствует 50%."),
+            ("Разбор","Сравнивает замер со средним за предыдущие 10 с. Разница указана в процентных пунктах."),
             ("GPU и диск","Показаны самый занятый движок GPU и самый загруженный диск. Прочерк означает отсутствие данных."),
             ("Процессы","I/O включает файлы и сеть. Совпадение пика с задержкой не доказывает её причину."),
             ("Отчёт","За 30 минут сохраняются время, показания, имена процессов и PID. Экспорт создаёт локальный JSON."),
             ("Клавиши","Стрелки перемещают маркер по секундам. Esc возвращает к текущим данным."),
         ].iter().enumerate(){
-            let y=379+i as i32*45;
+            let y=433+i as i32*39;
             c.text(35,y,152,15,TXT,true,title);
             c.text(197,y,855,15,SUB,false,detail);
         }

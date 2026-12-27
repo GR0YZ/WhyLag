@@ -30,13 +30,32 @@ pub enum Cause {
     Ram,
     Disk,
     Gpu,
+    Marker,
+}
+
+pub const RESOURCES: [Cause; 4] = [Cause::Cpu, Cause::Gpu, Cause::Ram, Cause::Disk];
+pub const MAX_GAP_MS: u64 = 2200;
+
+pub struct Analysis {
+    pub before: [Option<f64>; 4],
+    pub focus: Option<Cause>,
 }
 
 impl Sample {
+    pub fn loads(&self) -> [Option<f64>; 4] {
+        [Some(self.cpu), self.gpu, Some(self.ram), self.disk]
+    }
+
     fn pressure(&self) -> Option<Cause> {
         if self.delay_ms >= 300 {
             Some(Cause::Delay)
-        } else if self.cpu >= 92.0 {
+        } else {
+            self.busy_resource()
+        }
+    }
+
+    fn busy_resource(&self) -> Option<Cause> {
+        if self.cpu >= 92.0 {
             Some(Cause::Cpu)
         } else if self.disk.unwrap_or_default() >= 95.0 {
             Some(Cause::Disk)
@@ -63,7 +82,7 @@ impl Sample {
 
     pub fn compact(&mut self) {
         let mut keep = std::collections::HashSet::new();
-        for key in [Cause::Cpu, Cause::Ram, Cause::Disk, Cause::Gpu] {
+        for key in RESOURCES {
             keep.extend(self.ranked(key).iter().take(8).map(|p| p.pid));
         }
         self.processes.retain(|p| keep.contains(&p.pid));
@@ -71,6 +90,7 @@ impl Sample {
 
     fn severity(&self, c: Cause) -> f64 {
         match c {
+            Cause::Marker => 0.,
             Cause::Delay => self.delay_ms as f64,
             Cause::Cpu => self.cpu,
             Cause::Disk => self.disk.unwrap_or_default(),
@@ -97,6 +117,88 @@ pub struct History {
 impl History {
     pub fn find(&self, t: u64) -> Option<&Sample> {
         self.samples.iter().rev().find(|s| s.timestamp_ms == t)
+    }
+
+    // Markers are independent of automatic events, even during a long plateau.
+    pub fn mark(&mut self) -> Option<u64> {
+        let t = self.samples.back()?.timestamp_ms;
+        if !self
+            .events
+            .back()
+            .is_some_and(|e| e.cause == Cause::Marker && e.peak == t)
+        {
+            self.events.push_back(Event {
+                cause: Cause::Marker,
+                start: t,
+                end: t,
+                peak: t,
+            });
+        }
+        Some(t)
+    }
+
+    // A user often hits the shortcut a second or two after the hitch.
+    // Keep the original mark and offer a separate jump to a nearby reading.
+    pub fn preceding_spike(&self, t: u64) -> Option<&Sample> {
+        if !self
+            .events
+            .iter()
+            .any(|e| e.cause == Cause::Marker && e.peak == t)
+        {
+            return None;
+        }
+        let mut next = t;
+        for s in self
+            .samples
+            .iter()
+            .rev()
+            .skip_while(|s| s.timestamp_ms >= t)
+        {
+            if t - s.timestamp_ms > 3000 || next - s.timestamp_ms > MAX_GAP_MS {
+                break;
+            }
+            if s.pressure().is_some() {
+                return Some(s);
+            }
+            next = s.timestamp_ms;
+        }
+        None
+    }
+
+    pub fn analyze(&self, sample: &Sample) -> Analysis {
+        let t = sample.timestamp_ms;
+        let start = self
+            .events
+            .iter()
+            .rev()
+            .find(|e| e.cause != Cause::Marker && e.start <= t && t <= e.end)
+            .map_or(t, |e| e.start);
+        let mut totals = [0.; 4];
+        let mut counts = [0u32; 4];
+        let mut next = start;
+        for s in self
+            .samples
+            .iter()
+            .rev()
+            .skip_while(|s| s.timestamp_ms >= start)
+        {
+            if start - s.timestamp_ms > 10_000 || next - s.timestamp_ms > MAX_GAP_MS {
+                break;
+            }
+            next = s.timestamp_ms;
+            for (i, v) in s.loads().into_iter().enumerate() {
+                if let Some(v) = v {
+                    totals[i] += v;
+                    counts[i] += 1;
+                }
+            }
+        }
+        Analysis {
+            before: std::array::from_fn(|i| {
+                (counts[i] >= 3).then(|| totals[i] / f64::from(counts[i]))
+            }),
+            focus: sample.busy_resource(),
+        }
     }
 
     pub fn push(&mut self, mut s: Sample) {
@@ -127,17 +229,20 @@ impl History {
             }
         }
         s.compact();
-        let prev = self.samples.back().filter(|p| t - p.timestamp_ms <= 2200);
+        let prev = self
+            .samples
+            .back()
+            .filter(|p| t - p.timestamp_ms <= MAX_GAP_MS);
         if let Some(c) = s.pressure() {
-            if let Some(e) = self
-                .events
-                .back()
-                .filter(|e| e.cause == c && prev.is_some_and(|p| p.timestamp_ms == e.end))
-            {
+            let last = self.events.iter().rposition(|e| e.cause != Cause::Marker);
+            if let Some(i) = last.filter(|&i| {
+                self.events[i].cause == c
+                    && prev.is_some_and(|p| p.timestamp_ms == self.events[i].end)
+            }) {
                 let higher = self
-                    .find(e.peak)
+                    .find(self.events[i].peak)
                     .is_none_or(|p| s.severity(c) > p.severity(c));
-                let e = self.events.back_mut().unwrap();
+                let e = &mut self.events[i];
                 if higher {
                     e.peak = t;
                 }
@@ -211,6 +316,81 @@ mod tests {
         }
         assert_eq!(h.samples.len(), 1800);
         assert!(h.find(h.events[0].peak).is_some());
+    }
+    #[test]
+    fn marks_do_not_split_or_hide_automatic_events() {
+        let mut h = History::default();
+        assert_eq!(h.mark(), None);
+        h.push(at(1, 96.));
+        h.mark();
+        h.push(at(2, 97.));
+        h.mark();
+        h.mark();
+        h.push(at(3, 99.));
+        assert_eq!(h.events.len(), 3);
+        assert_eq!((h.events[1].start, h.events[1].peak), (1000, 3000));
+        assert_eq!(
+            serde_json::to_value(&h).unwrap()["events"][2]["cause"],
+            "Marker"
+        );
+        h.push(at(1802, 2.));
+        assert_eq!(h.events.len(), 1);
+        assert_eq!(h.events[0].start, 3000);
+        h.push(at(1803, 2.));
+        assert!(h.events.is_empty());
+    }
+    #[test]
+    fn delayed_mark_links_only_to_a_recent_spike() {
+        let mut h = History::default();
+        for n in 1..=4 {
+            h.push(at(n, if n == 1 { 99. } else { 8. }));
+        }
+        assert!(h.preceding_spike(4000).is_none());
+        h.mark();
+        assert_eq!(h.preceding_spike(4000).unwrap().timestamp_ms, 1000);
+        h.push(at(5, 0.));
+        h.mark();
+        assert!(h.preceding_spike(5000).is_none());
+        h.push(at(6, 99.));
+        h.push(at(9, 0.));
+        h.mark();
+        assert!(h.preceding_spike(9000).is_none());
+    }
+    #[test]
+    fn baseline_excludes_entire_event_and_missing_counters() {
+        let mut h = History::default();
+        h.push(at(1, 76.));
+        for n in 2..12 {
+            h.push(Sample {
+                gpu: (n < 5).then_some(60.),
+                disk: (n < 4).then_some(80.),
+                ..at(n, n as f64)
+            });
+        }
+        h.push(at(12, 93.));
+        h.push(at(13, 95.));
+        h.mark();
+        h.push(at(14, 99.));
+        let a = h.analyze(h.find(14000).unwrap());
+        assert_eq!(a.before, [Some(6.5), Some(60.), Some(0.), None]);
+        assert_eq!(a.focus, Some(Cause::Cpu));
+        assert_eq!(h.analyze(h.find(13000).unwrap()).before, a.before);
+    }
+    #[test]
+    fn gaps_and_short_history_leave_baseline_unknown() {
+        let mut h = History::default();
+        for n in [1, 2, 3, 7, 8] {
+            h.push(at(n, 12.));
+        }
+        h.push(Sample {
+            delay_ms: 444,
+            gpu: Some(99.),
+            ..at(9, 24.)
+        });
+        let a = h.analyze(h.samples.back().unwrap());
+        assert_eq!(a.before, [None; 4]);
+        assert_eq!(a.focus, Some(Cause::Gpu));
+        assert_eq!(h.analyze(h.find(1000).unwrap()).focus, None);
     }
     #[test]
     fn preserves_distinct_io_leader() {

@@ -36,6 +36,9 @@ struct App {
     page: usize,
     scale: f64,
     settings: bool,
+    details: bool,
+    hotkey: bool,
+    waiting_for_mark: bool,
     auto: bool,
     demo: bool,
     status: String,
@@ -44,13 +47,75 @@ struct App {
     installed: bool,
     checked: Instant,
 }
-fn opt_out() -> PathBuf {
+fn preference(name: &str) -> PathBuf {
     PathBuf::from(std::env::var_os("LOCALAPPDATA").unwrap_or_default())
         .join("WhyLag")
-        .join("no-auto-update")
+        .join(name)
+}
+
+const MARK_ID: i32 = 1;
+
+fn register_mark(hwnd: HWND) -> bool {
+    unsafe {
+        RegisterHotKey(
+            hwnd,
+            MARK_ID,
+            MOD_CONTROL | MOD_ALT | MOD_NOREPEAT,
+            VK_F8.into(),
+        ) != 0
+    }
 }
 
 impl App {
+    fn toggle_hotkey(&mut self, hwnd: HWND) {
+        let path = preference("no-hotkey");
+        if self.hotkey {
+            if unsafe { UnregisterHotKey(hwnd, MARK_ID) } == 0 {
+                self.notice = "Не удалось отключить сочетание клавиш".into();
+                return;
+            }
+        } else if !register_mark(hwnd) {
+            self.notice = "Сочетание Ctrl+Alt+F8 недоступно. Используйте кнопку «Метка».".into();
+            return;
+        }
+        self.hotkey = !self.hotkey;
+        let result = if !self.hotkey {
+            fs::create_dir_all(path.parent().unwrap()).and_then(|_| fs::write(path, b"off"))
+        } else if path.exists() {
+            fs::remove_file(path)
+        } else {
+            Ok(())
+        };
+        self.notice = if result.is_err() {
+            "Настройка действует до перезапуска".into()
+        } else {
+            String::new()
+        };
+    }
+
+    fn inspect(&mut self, time: u64) {
+        if let Some(s) = self.history.find(time) {
+            self.sort = self.history.analyze(s).focus.unwrap_or(Cause::Cpu);
+            self.selected = Some(time);
+            self.details = true;
+            self.fit();
+        }
+    }
+
+    fn mark(&mut self) {
+        self.waiting_for_mark = false;
+        if let Some(t) = self.history.mark() {
+            self.page = 0;
+            self.inspect(t);
+            if !self.installed {
+                self.notice = format!(
+                    "Метка добавлена в {}",
+                    self.history.samples.back().unwrap().time
+                );
+            }
+        }
+    }
+
     fn new(scale: f64, demo: bool) -> Self {
         let (tx, rx) = mpsc::channel();
         let mut history = History::default();
@@ -70,7 +135,10 @@ impl App {
             page: 0,
             scale,
             settings: false,
-            auto: !opt_out().exists() && !demo,
+            details: false,
+            hotkey: false,
+            waiting_for_mark: false,
+            auto: !preference("no-auto-update").exists() && !demo,
             demo,
             status: "Проверка отключена".into(),
             notice: String::new(),
@@ -96,14 +164,18 @@ impl App {
         });
     }
     fn tick(&mut self) {
-        for s in self.rx.try_iter() {
+        while let Ok(s) = self.rx.try_recv() {
             self.history.push(s);
+            if self.waiting_for_mark {
+                self.mark();
+            }
         }
         if self
             .selected
             .is_some_and(|t| self.history.find(t).is_none())
         {
-            self.selected = None
+            self.selected = None;
+            self.details = false;
         }
         self.fit();
         self.page = self
@@ -138,6 +210,9 @@ impl App {
         if s.is_empty() || self.settings {
             return;
         }
+        if !self.installed {
+            self.notice.clear();
+        }
         let current = self
             .selected
             .and_then(|t| s.iter().position(|p| p.timestamp_ms == t))
@@ -148,6 +223,7 @@ impl App {
         } else {
             Some(s[next].timestamp_ms)
         };
+        self.details &= self.selected.is_some();
         self.fit();
     }
     fn fit(&mut self) {
@@ -159,11 +235,43 @@ impl App {
         }
     }
     fn apply(&mut self, action: Action) {
+        if !self.installed {
+            self.notice.clear();
+        }
         match action {
+            Action::Mark => {
+                self.tick();
+                let now = std::time::SystemTime::now()
+                    .duration_since(std::time::UNIX_EPOCH)
+                    .unwrap_or_default()
+                    .as_millis() as u64;
+                if self.demo
+                    || self
+                        .history
+                        .samples
+                        .back()
+                        .is_some_and(|s| now.abs_diff(s.timestamp_ms) <= crate::history::MAX_GAP_MS)
+                {
+                    self.mark();
+                } else {
+                    self.waiting_for_mark = true;
+                    self.notice = "Метка появится при следующем замере".into();
+                }
+            }
+            Action::Earlier(t) => self.inspect(t),
+            Action::Journal => self.details = false,
+            Action::Details => {
+                if let Some(t) = self
+                    .selected
+                    .or_else(|| self.history.samples.back().map(|s| s.timestamp_ms))
+                {
+                    self.inspect(t);
+                }
+            }
             Action::Settings => self.settings = !self.settings,
             Action::Back => self.settings = false,
             Action::Auto => {
-                let file = opt_out();
+                let file = preference("no-auto-update");
                 let result = if self.auto {
                     fs::create_dir_all(file.parent().unwrap()).and_then(|_| fs::write(file, b"off"))
                 } else {
@@ -195,20 +303,12 @@ impl App {
             Action::Next => self.page += 1,
             Action::Event(i) => {
                 if let Some(e) = self.history.events.iter().rev().nth(i) {
-                    self.selected = Some(e.peak);
-                    self.sort = if e.cause == Cause::Delay {
-                        Cause::Cpu
-                    } else {
-                        e.cause
-                    };
-                    self.fit();
+                    self.inspect(e.peak);
                 }
             }
             _ => (),
         }
-        if !self.installed {
-            self.notice.clear();
-        }
+        self.details &= self.selected.is_some();
     }
 }
 
@@ -294,6 +394,10 @@ extern "system" fn wnd(hwnd: HWND, msg: u32, w: WPARAM, l: LPARAM) -> LRESULT {
         match msg {
             WM_PAINT => with_app(|a| draw::Canvas::paint(hwnd, a.scale, |c| a.draw(c))),
             WM_ERASEBKGND => return 1,
+            WM_HOTKEY if w == MARK_ID as usize => {
+                with_app(|a| a.apply(Action::Mark));
+                InvalidateRect(hwnd, null(), 0);
+            }
             WM_TIMER => {
                 with_app(App::tick);
                 if IsWindowVisible(hwnd) != 0 {
@@ -350,6 +454,7 @@ extern "system" fn wnd(hwnd: HWND, msg: u32, w: WPARAM, l: LPARAM) -> LRESULT {
                     } else if down == hit {
                         match hit {
                             Action::Tray => hide(hwnd),
+                            Action::Hotkey => with_app(|a| a.toggle_hotkey(hwnd)),
                             Action::Save => save(hwnd),
                             _ => with_app(|a| a.apply(hit)),
                         }
@@ -381,6 +486,9 @@ extern "system" fn wnd(hwnd: HWND, msg: u32, w: WPARAM, l: LPARAM) -> LRESULT {
                 }
             }
             WM_DESTROY => {
+                if with_app(|a| a.hotkey) {
+                    UnregisterHotKey(hwnd, MARK_ID);
+                }
                 tray(hwnd, NIM_DELETE);
                 PostQuitMessage(0);
             }
@@ -454,6 +562,15 @@ pub fn run() {
             (&1i32 as *const i32).cast(),
             4,
         );
+        if !demo && !preference("no-hotkey").exists() {
+            let registered = register_mark(hwnd);
+            with_app(|a| {
+                a.hotkey = registered;
+                if !registered {
+                    a.notice = "Ctrl+Alt+F8 недоступно. Используйте кнопку «Метка».".into();
+                }
+            });
+        }
         SetTimer(hwnd, 1, 1000, None);
         ShowWindow(hwnd, SW_SHOW);
         let mut msg = zeroed();
@@ -485,6 +602,46 @@ mod tests {
         assert_eq!(a.selected, Some(peak));
         a.apply(a.hit(412, 22));
         assert_eq!(a.selected, None);
+    }
+    #[test]
+    fn marker_and_tabs_preserve_selection() {
+        let mut a = App::new(1.0, true);
+        let last = a.history.samples.back().unwrap().timestamp_ms;
+        a.apply(a.hit(540, 20));
+        assert_eq!(a.selected, Some(last));
+        assert!(a.details);
+        assert_eq!(a.history.events.back().unwrap().cause, Cause::Marker);
+        assert_eq!(a.hit(840, 500), Action::None);
+        a.apply(a.hit(744, 399));
+        assert!(!a.details);
+        assert_eq!(a.selected, Some(last));
+        a.apply(a.hit(840, 468));
+        assert!(a.details);
+        a.apply(Action::Live);
+        assert!(!a.details);
+        a.apply(a.hit(960, 400));
+        assert!(a.details);
+        a.step(1);
+        assert!(!a.details);
+    }
+    #[test]
+    fn jump_from_late_mark_preserves_original_event() {
+        let mut a = App::new(1.0, true);
+        a.history.push(Sample {
+            timestamp_ms: 301000,
+            delay_ms: 400,
+            ..Default::default()
+        });
+        a.history.push(Sample {
+            timestamp_ms: 302000,
+            ..Default::default()
+        });
+        a.apply(Action::Mark);
+        assert_eq!(a.hit(566, 400), Action::Earlier(301000));
+        a.apply(a.hit(566, 400));
+        assert_eq!(a.selected, Some(301000));
+        assert_eq!(a.history.events.back().unwrap().peak, 302000);
+        assert_eq!(a.hit(566, 400), Action::None);
     }
     #[test]
     fn chart_clamps_drag_and_settings_hide_the_plot() {
